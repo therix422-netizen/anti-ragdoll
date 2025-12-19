@@ -1,0 +1,326 @@
+-- ANTI-RAGDOLL v1 (Moveable) - Standalone Script
+-- Prevents ragdoll by removing constraints and forcing standing state
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+-- Variables
+local LocalPlayer = Players.LocalPlayer
+local antiRagdollEnabled = false
+local ragdollConnections = {}
+local cachedCharData = {}
+
+-- Colors for notifications (optional)
+local COLORS = {
+    Success = Color3.fromRGB(120, 220, 255),
+    Error = Color3.fromRGB(255, 120, 160),
+    Warning = Color3.fromRGB(255, 215, 120),
+    Cyan = Color3.fromRGB(120, 200, 255),
+    Text = Color3.fromRGB(255, 255, 255)
+}
+
+-- Simple notification function (optional)
+local function showNotification(message, color)
+    color = color or COLORS.Text
+    
+    -- You can use your own notification system here
+    -- This is a basic implementation
+    print("[Anti-Ragdoll] " .. message)
+    
+    -- Optional: Create a simple UI notification
+    local screenGui = LocalPlayer:WaitForChild("PlayerGui")
+    local notification = Instance.new("ScreenGui", screenGui)
+    notification.Name = "AntiRagdollNotification"
+    notification.DisplayOrder = 999
+    
+    local frame = Instance.new("Frame", notification)
+    frame.Size = UDim2.new(0, 300, 0, 60)
+    frame.Position = UDim2.new(0.5, -150, 0, 20)
+    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+    frame.BackgroundTransparency = 0.2
+    frame.BorderSizePixel = 0
+    
+    local corner = Instance.new("UICorner", frame)
+    corner.CornerRadius = UDim.new(0, 10)
+    
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = color
+    stroke.Thickness = 2
+    stroke.Transparency = 0.3
+    
+    local label = Instance.new("TextLabel", frame)
+    label.Size = UDim2.new(1, -20, 1, -20)
+    label.Position = UDim2.new(0, 10, 0, 10)
+    label.BackgroundTransparency = 1
+    label.Text = message
+    label.TextColor3 = COLORS.Text
+    label.TextSize = 16
+    label.Font = Enum.Font.GothamBold
+    label.TextStrokeTransparency = 0.5
+    
+    -- Auto-remove after 3 seconds
+    task.delay(3, function()
+        if notification then
+            notification:Destroy()
+        end
+    end)
+end
+
+-- Cache character data for performance
+local function cacheCharacterData()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    
+    if not hum or not root then return false end
+    
+    cachedCharData = {
+        character = char,
+        humanoid = hum,
+        root = root,
+        isActive = true
+    }
+    
+    return true
+end
+
+-- Clean disconnect helper
+local function disconnectAll()
+    for _, conn in ipairs(ragdollConnections) do
+        if typeof(conn) == "RBXScriptConnection" then
+            pcall(function() conn:Disconnect() end)
+        end
+    end
+    ragdollConnections = {}
+end
+
+-- Check if currently ragdolled (using multiple detection methods)
+local function isRagdolled()
+    if not cachedCharData.humanoid then return false end
+    
+    local hum = cachedCharData.humanoid
+    local state = hum:GetState()
+    
+    -- State check
+    local ragdollStates = {
+        [Enum.HumanoidStateType.Physics] = true,
+        [Enum.HumanoidStateType.Ragdoll] = true,
+        [Enum.HumanoidStateType.FallingDown] = true
+    }
+    
+    if ragdollStates[state] then
+        return true
+    end
+    
+    -- Timer attribute check
+    local endTime = LocalPlayer:GetAttribute("RagdollEndTime")
+    if endTime then
+        local now = workspace:GetServerTimeNow()
+        if (endTime - now) > 0 then
+            return true
+        end
+    end
+    
+    return false
+end
+
+-- Remove all ragdoll constraints (v1 method)
+local function removeRagdollConstraints()
+    if not cachedCharData.character then return false end
+    
+    local removed = false
+    
+    for _, descendant in ipairs(cachedCharData.character:GetDescendants()) do
+        if descendant:IsA("BallSocketConstraint") or 
+           (descendant:IsA("Attachment") and descendant.Name:find("RagdollAttachment")) then
+            pcall(function()
+                descendant:Destroy()
+                removed = true
+            end)
+        end
+    end
+    
+    return removed
+end
+
+-- Force exit ragdoll state
+local function forceExitRagdoll()
+    if not cachedCharData.humanoid or not cachedCharData.root then return end
+    
+    local hum = cachedCharData.humanoid
+    local root = cachedCharData.root
+    
+    -- Clear ragdoll timer
+    pcall(function()
+        local now = workspace:GetServerTimeNow()
+        LocalPlayer:SetAttribute("RagdollEndTime", now)
+    end)
+    
+    -- Force standing state
+    if hum.Health > 0 then
+        hum:ChangeState(Enum.HumanoidStateType.Running)
+    end
+    
+    -- Reset physics
+    root.Anchored = false
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    
+    -- Remove any remaining constraints
+    removeRagdollConstraints()
+end
+
+-- Setup camera binding to prevent camera detaching
+local function setupCameraBinding()
+    if not cachedCharData.humanoid then return end
+    
+    local conn = RunService.RenderStepped:Connect(function()
+        if not antiRagdollEnabled then return end
+        
+        local cam = workspace.CurrentCamera
+        if cam and cachedCharData.humanoid and cam.CameraSubject ~= cachedCharData.humanoid then
+            cam.CameraSubject = cachedCharData.humanoid
+        end
+    end)
+    
+    table.insert(ragdollConnections, conn)
+end
+
+-- Main heartbeat loop for v1 (Moveable)
+local function v1HeartbeatLoop()
+    while antiRagdollEnabled and cachedCharData.humanoid do
+        task.wait()
+        
+        if isRagdolled() then
+            -- Remove constraints and force exit
+            local removed = removeRagdollConstraints()
+            forceExitRagdoll()
+            
+            -- Optional debug
+            if removed then
+                print("[Anti-Ragdoll] Removed ragdoll constraints")
+            end
+        end
+    end
+end
+
+-- Handle character respawn
+local function onCharacterAdded(char)
+    task.wait(0.5) -- Wait for character to load
+    
+    if not antiRagdollEnabled then return end
+    
+    if cacheCharacterData() then
+        setupCameraBinding()
+        task.spawn(v1HeartbeatLoop)
+        print("[Anti-Ragdoll] Character respawned, re-initialized")
+    end
+end
+
+-- Keybind setup
+local function setupKeybind()
+    local keybind = Enum.KeyCode.RightControl -- Change this to your preferred key
+    
+    local connection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        
+        if input.KeyCode == keybind then
+            if antiRagdollEnabled then
+                disableAntiRagdoll()
+            else
+                enableAntiRagdoll()
+            end
+        end
+    end)
+    
+    table.insert(ragdollConnections, connection)
+end
+
+-- Main enable function
+local function enableAntiRagdoll()
+    if antiRagdollEnabled then 
+        showNotification("Anti-Ragdoll already enabled!", COLORS.Warning)
+        return 
+    end
+    
+    -- Cache character data
+    if not cacheCharacterData() then
+        showNotification("Failed to cache character data!", COLORS.Error)
+        return
+    end
+    
+    antiRagdollEnabled = true
+    
+    -- Setup character respawn listener
+    local charConn = LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+    table.insert(ragdollConnections, charConn)
+    
+    -- Setup keybind
+    setupKeybind()
+    
+    -- Setup camera binding
+    setupCameraBinding()
+    
+    -- Start heartbeat loop
+    task.spawn(v1HeartbeatLoop)
+    
+    showNotification("Anti-Ragdoll v1 (Moveable) Enabled", COLORS.Success)
+    print("[Anti-Ragdoll] Enabled successfully")
+end
+
+-- Main disable function
+local function disableAntiRagdoll()
+    if not antiRagdollEnabled then 
+        showNotification("Anti-Ragdoll not enabled!", COLORS.Warning)
+        return 
+    end
+    
+    antiRagdollEnabled = false
+    
+    -- Disconnect all connections
+    disconnectAll()
+    
+    -- Clear cache
+    cachedCharData = {}
+    
+    showNotification("Anti-Ragdoll Disabled", COLORS.Error)
+    print("[Anti-Ragdoll] Disabled")
+end
+
+-- Auto-start on script execution (optional)
+local function initialize()
+    if not game:IsLoaded() then
+        game.Loaded:Wait()
+    end
+    
+    task.wait(2) -- Wait a bit for everything to load
+    
+    print("========================================")
+    print("ANTI-RAGDOLL v1 (Moveable) Script Loaded")
+    print("========================================")
+    print("Features:")
+    print("- Removes ragdoll constraints")
+    print("- Forces standing state when ragdolled")
+    print("- Keeps camera attached to character")
+    print("- Works on character respawn")
+    print("========================================")
+    print("Keybind: RightControl (toggle)")
+    print("========================================")
+    
+    -- Auto-enable on start (optional - remove if you don't want this)
+    enableAntiRagdoll()
+end
+
+-- Start initialization
+task.spawn(initialize)
+
+-- Return functions for external use (optional)
+return {
+    Enable = enableAntiRagdoll,
+    Disable = disableAntiRagdoll,
+    IsEnabled = function() return antiRagdollEnabled end
+}
